@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import xgboost as xgb
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List
@@ -51,14 +51,20 @@ class FraudTransformer(nn.Module):
 
 DEVICE = torch.device("cpu")
 
-transformer_ieee = FraudTransformer(input_dim=358)
-transformer_ieee.load_state_dict(
-    torch.load("transformer_ieee.pt", map_location=DEVICE)
-)
-transformer_ieee.eval()
+# Input feature count for each dataset
+DATASETS = {"ieee": 358, "ulb": 30}
 
-xgb_ieee = xgb.XGBClassifier()
-xgb_ieee.load_model("xgb_ieee.json")
+def load_models(name: str, input_dim: int):
+    transformer = FraudTransformer(input_dim=input_dim)
+    transformer.load_state_dict(
+        torch.load(f"transformer_{name}.pt", map_location=DEVICE)
+    )
+    transformer.eval()
+    booster = xgb.XGBClassifier()
+    booster.load_model(f"xgb_{name}.json")
+    return transformer, booster
+
+MODELS = {name: load_models(name, dim) for name, dim in DATASETS.items()}
 
 print("Models loaded successfully")
 
@@ -96,12 +102,26 @@ def health():
 
 @app.post("/predict", response_model=PredictionResponse)
 def predict(request: TransactionRequest):
+    dataset = request.dataset.lower()
+    if dataset not in MODELS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown dataset '{request.dataset}'. Use one of: {list(MODELS)}"
+        )
+    expected = DATASETS[dataset]
+    if len(request.features) != expected:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Dataset '{dataset}' expects {expected} features, got {len(request.features)}"
+        )
+    transformer, booster = MODELS[dataset]
+
     start = time.time()
     features = np.array(request.features, dtype=np.float32)
     with torch.no_grad():
         x = torch.FloatTensor(features).unsqueeze(0)
-        tf_prob = transformer_ieee(x).item()
-    xgb_prob = xgb_ieee.predict_proba(
+        tf_prob = transformer(x).item()
+    xgb_prob = booster.predict_proba(
         features.reshape(1, -1)
     )[0][1]
     final_prob = 0.6 * tf_prob + 0.4 * xgb_prob
@@ -111,7 +131,7 @@ def predict(request: TransactionRequest):
         fraud_probability = round(float(final_prob), 4),
         risk_level        = get_risk_level(final_prob),
         inference_time_ms = round(inference_ms, 2),
-        model_used        = "Transformer+XGBoost Ensemble"
+        model_used        = f"Transformer+XGBoost Ensemble ({dataset})"
     )
 
 @app.post("/predict/batch")
